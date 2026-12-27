@@ -28,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -2616,27 +2617,38 @@ func TestStreamableClientContextPropagation(t *testing.T) {
 }
 
 func TestStreamableSessionTimeout(t *testing.T) {
-	// TODO: this test relies on timing and may be flaky.
-	// Fixing with testing/synctest is challenging because it uses real I/O (via
-	// httptest.NewServer).
+	synctest.Test(t, testStreamableSessionTimeout)
+}
+
+func testStreamableSessionTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	server := NewServer(testImpl, nil)
 
+	const timeout = 50 * time.Millisecond
 	deleted := make(chan string, 1)
 	handler := NewStreamableHTTPHandler(
 		func(req *http.Request) *Server { return server },
-		&StreamableHTTPOptions{
-			SessionTimeout: 50 * time.Millisecond,
-		},
+		&StreamableHTTPOptions{SessionTimeout: timeout},
 	)
 	handler.onTransportDeletion = func(sessionID string) {
 		deleted <- sessionID
 	}
 
-	httpServer := httptest.NewServer(mustNotPanic(t, handler))
-	defer httpServer.Close()
+	// Route POSTs in memory so synctest controls time throughout the session.
+	transport := &StreamableClientTransport{
+		Endpoint:             "http://localhost",
+		DisableStandaloneSSE: true,
+		HTTPClient: &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Body != nil {
+				defer req.Body.Close()
+			}
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			return w.Result(), nil
+		})},
+	}
 
 	// Connect a client to create a session.
 	// Pin to 2025-11-25: under 2026-07-28 the client probes server/discover
@@ -2644,7 +2656,7 @@ func TestStreamableSessionTimeout(t *testing.T) {
 	// protocol), opening an extra HTTP connection and therefore an extra
 	// session. Pinning to 2025-11-25 skips the discover probe.
 	client := NewClient(testImpl, nil)
-	session, err := client.Connect(ctx, &StreamableClientTransport{Endpoint: httpServer.URL}, &ClientSessionOptions{protocolVersion: protocolVersion20251125})
+	session, err := client.Connect(ctx, transport, &ClientSessionOptions{protocolVersion: protocolVersion20251125})
 	if err != nil {
 		t.Fatalf("client.Connect() failed: %v", err)
 	}
@@ -2664,27 +2676,27 @@ func TestStreamableSessionTimeout(t *testing.T) {
 		t.Fatalf("server session is %q, want %q", got, sessionID)
 	}
 
-	// Test that (possibly concurrent) requests keep the session alive.
-	//
-	// Spin up two goroutines, each making a request every 10ms. These requests
-	// should keep the server from timing out.
+	// Concurrent POSTs keep the session alive across several idle periods.
 	var wg sync.WaitGroup
 	for range 2 {
 		wg.Go(func() {
 			for range 20 {
+				time.Sleep(10 * time.Millisecond)
 				if _, err := session.ListTools(ctx, nil); err != nil {
 					t.Errorf("ListTools failed: %v", err)
 				}
-				time.Sleep(10 * time.Millisecond)
 			}
 		})
 	}
 
 	wg.Wait()
 
-	// Wait for the session to be cleaned up.
+	idle := time.Now()
 	select {
 	case deletedID := <-deleted:
+		if got := time.Since(idle); got != timeout {
+			t.Errorf("session expired after %v idle, want %v", got, timeout)
+		}
 		if deletedID != sessionID {
 			t.Errorf("deleted session ID = %q, want %q", deletedID, sessionID)
 		}
