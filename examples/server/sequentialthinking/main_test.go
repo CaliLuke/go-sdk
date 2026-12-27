@@ -398,7 +398,24 @@ func TestThinkingHistory(t *testing.T) {
 		t.Errorf("expected session resource template, got %v", templates.ResourceTemplates)
 	}
 
-	for _, id := range []string{"session1", "second session"} {
+	reserved, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "start_thinking",
+		Arguments: StartThinkingArgs{SessionID: "sessions", Problem: "Reserved ID"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reserved.IsError {
+		t.Fatal("start_thinking accepted the collection ID")
+	}
+
+	sessionsByURI := map[string]string{
+		"thinking://session1":         "session1",
+		"thinking://second%20session": "second session",
+		"thinking://sessions%2F1":     "sessions/1",
+		"thinking://sessions%252F1":   "sessions%2F1",
+	}
+	for _, id := range sessionsByURI {
 		result, err := session.CallTool(ctx, &mcp.CallToolParams{
 			Name:      "start_thinking",
 			Arguments: StartThinkingArgs{SessionID: id, Problem: "Problem for " + id},
@@ -426,11 +443,11 @@ func TestThinkingHistory(t *testing.T) {
 	}
 	var sessions []ThinkingSession
 	read("thinking://sessions", &sessions)
-	if len(sessions) != 2 {
-		t.Errorf("got %d sessions, want 2", len(sessions))
+	if len(sessions) != len(sessionsByURI) {
+		t.Errorf("got %d sessions, want %d", len(sessions), len(sessionsByURI))
 	}
 
-	for uri, id := range map[string]string{"thinking://session1": "session1", "thinking://second%20session": "second session"} {
+	for uri, id := range sessionsByURI {
 		var got ThinkingSession
 		read(uri, &got)
 		if got.ID != id || got.Problem != "Problem for "+id {

@@ -13,7 +13,7 @@ Begins a new sequential thinking session for a complex problem.
 **Parameters:**
 
 - `problem` (string): The problem or question to think about
-- `sessionId` (string, optional): Custom session identifier
+- `sessionId` (string, optional): Custom session identifier. The name `sessions` is reserved for the collection.
 - `estimatedSteps` (int, optional): Initial estimate of thinking steps needed
 
 ### 2. Continue Thinking (`continue_thinking`)
@@ -44,7 +44,7 @@ Provides a complete review of the thinking process for a session.
 Access thinking session data and history in JSON format.
 
 - `thinking://sessions` - List all thinking sessions
-- `thinking://{sessionId}` - Get specific session details
+- `thinking://{sessionId}` - Get specific session details. Percent-encode the ID once, so `design/1` becomes `thinking://design%2F1`.
 
 ## Core Concepts
 

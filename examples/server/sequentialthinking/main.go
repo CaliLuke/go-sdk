@@ -230,6 +230,9 @@ func deepCopyThoughts(thoughts []*Thought) []*Thought {
 // StartThinking begins a new sequential thinking session for a complex problem.
 func StartThinking(ctx context.Context, _ *mcp.CallToolRequest, args StartThinkingArgs) (*mcp.CallToolResult, any, error) {
 	sessionID := args.SessionID
+	if sessionID == "sessions" {
+		return nil, nil, fmt.Errorf("session ID %q is reserved for the thinking://sessions collection", sessionID)
+	}
 	if sessionID == "" {
 		sessionID = rand.Text()
 	}
