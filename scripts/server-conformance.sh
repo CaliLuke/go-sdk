@@ -58,15 +58,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Set up the work directory.
+# Resolve paths before changing the runner's working directory.
+unset CDPATH
+if [ -n "$CONFORMANCE_REPO" ]; then
+    CONFORMANCE_REPO=$(cd -- "$CONFORMANCE_REPO" && pwd)
+fi
 if [ -n "$RESULT_DIR" ]; then
-    mkdir -p "$RESULT_DIR"
+    mkdir -p -- "$RESULT_DIR"
+    RESULT_DIR=$(cd -- "$RESULT_DIR" && pwd)
     WORKDIR="$RESULT_DIR"
 else
     WORKDIR=$(mktemp -d)
 fi
 
-# Build the conformance server.
 go build -o "$WORKDIR/conformance-server" ./conformance/everything-server
 
 # Start the server in the background.
@@ -83,8 +87,16 @@ echo "Server pid is $SERVER_PID"
 
 # Wait for server to be ready
 echo "Waiting for server to be ready..."
-if ! timeout 15 bash -c "until curl -s http://localhost:$PORT > /dev/null 2>&1; do sleep 0.5; done"; then
-    echo "Server failed to start within 15 seconds."
+deadline=$((SECONDS + 15))
+until curl -s --max-time 1 "http://localhost:$PORT" >/dev/null; do
+    if ! kill -0 "$SERVER_PID" 2>/dev/null || (( SECONDS >= deadline )); then
+        echo "Server failed to start within 15 seconds."
+        exit 1
+    fi
+    sleep 0.5
+done
+if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "Server exited before the suite started."
     exit 1
 fi
 

@@ -7,7 +7,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -229,67 +231,81 @@ func TestContinueThinkingRevision(t *testing.T) {
 	}
 }
 
-// func TestContinueThinkingBranching(t *testing.T) {
-// 	// Setup session with existing thoughts
-// 	store = NewSessionStore()
-// 	session := &ThinkingSession{
-// 		ID:      "test_branch",
-// 		Problem: "Test problem",
-// 		Thoughts: []*Thought{
-// 			{Index: 1, Content: "First thought", Created: time.Now()},
-// 		},
-// 		CurrentThought: 1,
-// 		EstimatedTotal: 3,
-// 		Status:         "active",
-// 		Created:        time.Now(),
-// 		LastActivity:   time.Now(),
-// 		Branches:       []string{},
-// 	}
-// 	store.SetSession(session)
+func TestContinueThinkingBranching(t *testing.T) {
+	store = NewSessionStore()
+	store.SetSession(&ThinkingSession{ID: "parent", Thoughts: []*Thought{{Content: "first"}}})
+	_, _, err := ContinueThinking(t.Context(), nil, ContinueThinkingArgs{SessionID: "parent", CreateBranch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, _ := store.Session("parent")
+	if len(parent.Branches) != 1 {
+		t.Fatalf("branches = %v, want one", parent.Branches)
+	}
+	child, ok := store.Session(parent.Branches[0])
+	if !ok || len(child.Thoughts) != 1 || child.Thoughts[0].Content != "first" {
+		t.Fatalf("branch did not inherit thoughts: %+v", child)
+	}
+	if child.Thoughts[0] == parent.Thoughts[0] {
+		t.Error("branch shares a thought with its parent")
+	}
+}
 
-// 	ctx := context.Background()
-// 	continueArgs := ContinueThinkingArgs{
-// 		SessionID:    "test_branch",
-// 		Thought:      "Alternative approach",
-// 		CreateBranch: true,
-// 	}
+func TestConcurrentBranchesPreserveExistingSession(t *testing.T) {
+	store = NewSessionStore()
+	store.SetSession(&ThinkingSession{ID: "parent"})
+	occupied := &ThinkingSession{ID: "parent_branch_1", Problem: "keep me"}
+	store.SetSession(occupied)
 
-// 	continueParams := &mcp.CallToolParamsFor[ContinueThinkingArgs]{
-// 		Name:      "continue_thinking",
-// 		Arguments: continueArgs,
-// 	}
+	const count = 8
+	var wg sync.WaitGroup
+	for range count {
+		wg.Go(func() {
+			_, _, err := ContinueThinking(t.Context(), nil, ContinueThinkingArgs{SessionID: "parent", CreateBranch: true})
+			if err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
 
-// 	// Verify branch creation message
-// 	textContent, ok := result.Content[0].(*mcp.TextContent)
-// 	if !ok {
-// 		t.Fatal("Expected TextContent")
-// 	}
+	if got, _ := store.Session(occupied.ID); got != occupied {
+		t.Errorf("existing session was replaced by %+v", got)
+	}
+	parent, _ := store.Session("parent")
+	if len(parent.Branches) != count {
+		t.Fatalf("got %d branches, want %d", len(parent.Branches), count)
+	}
+	seen := map[string]bool{occupied.ID: true}
+	for _, id := range parent.Branches {
+		if _, ok := store.Session(id); !ok || seen[id] {
+			t.Errorf("missing or reused branch ID %q", id)
+		}
+		seen[id] = true
+	}
+}
 
-// 	if !strings.Contains(textContent.Text, "Created branch") {
-// 		t.Error("Result should indicate branch creation")
-// 	}
-
-// 	// Verify branch was created
-// 	updatedSession, _ := store.Session("test_branch")
-// 	if len(updatedSession.Branches) != 1 {
-// 		t.Errorf("Expected 1 branch, got %d", len(updatedSession.Branches))
-// 	}
-
-// 	branchID := updatedSession.Branches[0]
-// 	if !strings.Contains(branchID, "test_branch_branch_") {
-// 		t.Error("Branch ID should contain parent session ID")
-// 	}
-
-// 	// Verify branch session exists
-// 	branchSession, exists := store.Session(branchID)
-// 	if !exists {
-// 		t.Fatal("Branch session should exist")
-// 	}
-
-// 	if len(branchSession.Thoughts) != 1 {
-// 		t.Error("Branch should inherit parent thoughts")
-// 	}
-// }
+func TestSessionUpdateAfterReplacement(t *testing.T) {
+	s := NewSessionStore()
+	s.SetSession(&ThinkingSession{ID: "id", Problem: "original"})
+	replaced := false
+	err := s.CompareAndSwap("id", func(session *ThinkingSession) (*ThinkingSession, error) {
+		if !replaced {
+			// Restart under the same ID between the read and the commit.
+			s.SetSession(&ThinkingSession{ID: "id", Problem: "replacement"})
+			replaced = true
+		}
+		session.CurrentThought++
+		return session, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Session("id")
+	if got.Problem != "replacement" || got.CurrentThought != 1 {
+		t.Fatalf("expected update on replacement session, got %+v", got)
+	}
+}
 
 func TestReviewThinking(t *testing.T) {
 	// Setup session with thoughts
@@ -359,83 +375,74 @@ func TestReviewThinking(t *testing.T) {
 }
 
 func TestThinkingHistory(t *testing.T) {
-	// Setup test sessions
 	store = NewSessionStore()
-	session1 := &ThinkingSession{
-		ID:             "session1",
-		Problem:        "Problem 1",
-		Thoughts:       []*Thought{{Index: 1, Content: "Thought 1", Created: time.Now()}},
-		CurrentThought: 1,
-		EstimatedTotal: 2,
-		Status:         "active",
-		Created:        time.Now(),
-		LastActivity:   time.Now(),
-	}
-	session2 := &ThinkingSession{
-		ID:             "session2",
-		Problem:        "Problem 2",
-		Thoughts:       []*Thought{{Index: 1, Content: "Thought 1", Created: time.Now()}},
-		CurrentThought: 1,
-		EstimatedTotal: 3,
-		Status:         "completed",
-		Created:        time.Now(),
-		LastActivity:   time.Now(),
-	}
-	store.SetSession(session1)
-	store.SetSession(session2)
-
-	ctx := context.Background()
-
-	// Test listing all sessions
-	result, err := ThinkingHistory(ctx, &mcp.ReadResourceRequest{
-		Params: &mcp.ReadResourceParams{
-			URI: "thinking://sessions",
-		},
-	})
+	ctx := t.Context()
+	ct, st := mcp.NewInMemoryTransports()
+	server, err := newServer().Connect(ctx, st, nil)
 	if err != nil {
-		t.Fatalf("ThinkingHistory() error = %v", err)
+		t.Fatal(err)
 	}
-
-	if len(result.Contents) != 1 {
-		t.Fatal("Expected 1 content item")
-	}
-
-	content := result.Contents[0]
-	if content.MIMEType != "application/json" {
-		t.Error("Expected JSON MIME type")
-	}
-
-	// Parse and verify sessions list
-	var sessions []*ThinkingSession
-	err = json.Unmarshal([]byte(content.Text), &sessions)
+	defer server.Close()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil)
+	session, err := client.Connect(ctx, ct, nil)
 	if err != nil {
-		t.Fatalf("Failed to parse sessions JSON: %v", err)
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	templates, err := session.ListResourceTemplates(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(templates.ResourceTemplates) != 1 || templates.ResourceTemplates[0].URITemplate != "thinking://{sessionId}" {
+		t.Errorf("expected session resource template, got %v", templates.ResourceTemplates)
 	}
 
+	for _, id := range []string{"session1", "second session"} {
+		result, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "start_thinking",
+			Arguments: StartThinkingArgs{SessionID: id, Problem: "Problem for " + id},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.IsError {
+			t.Fatalf("start_thinking failed: %v", result.Content)
+		}
+	}
+
+	read := func(uri string, dst any) {
+		t.Helper()
+		result, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
+		if err != nil {
+			t.Fatalf("read %s: %v", uri, err)
+		}
+		if len(result.Contents) != 1 || result.Contents[0].URI != uri || result.Contents[0].MIMEType != "application/json" {
+			t.Fatalf("invalid contents for %s: %v", uri, result.Contents)
+		}
+		if err := json.Unmarshal([]byte(result.Contents[0].Text), dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var sessions []ThinkingSession
+	read("thinking://sessions", &sessions)
 	if len(sessions) != 2 {
-		t.Errorf("Expected 2 sessions, got %d", len(sessions))
+		t.Errorf("got %d sessions, want 2", len(sessions))
 	}
 
-	// Test getting specific session
-	result, err = ThinkingHistory(ctx, &mcp.ReadResourceRequest{
-		Params: &mcp.ReadResourceParams{URI: "thinking://session1"},
-	})
-	if err != nil {
-		t.Fatalf("ThinkingHistory() error = %v", err)
+	for uri, id := range map[string]string{"thinking://session1": "session1", "thinking://second%20session": "second session"} {
+		var got ThinkingSession
+		read(uri, &got)
+		if got.ID != id || got.Problem != "Problem for "+id {
+			t.Errorf("wrong session for %s: %+v", uri, got)
+		}
 	}
 
-	var retrievedSession ThinkingSession
-	err = json.Unmarshal([]byte(result.Contents[0].Text), &retrievedSession)
-	if err != nil {
-		t.Fatalf("Failed to parse session JSON: %v", err)
-	}
-
-	if retrievedSession.ID != "session1" {
-		t.Errorf("Expected session ID 'session1', got %s", retrievedSession.ID)
-	}
-
-	if retrievedSession.Problem != "Problem 1" {
-		t.Errorf("Expected problem 'Problem 1', got %s", retrievedSession.Problem)
+	for _, uri := range []string{"thinking://missing", "thinking://session1/extra", "other://session1"} {
+		_, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
+		if !errors.Is(err, mcp.ResourceNotFoundError(uri)) {
+			t.Errorf("read %s: got %v, want resource not found", uri, err)
+		}
 	}
 }
 

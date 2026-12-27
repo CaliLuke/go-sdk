@@ -613,10 +613,8 @@ func (cs *ClientSession) lookupTool(name string) *Tool {
 // The cleanup function must be called even if the await function is never called,
 // to prevent leaking the registration.
 func (cs *ClientSession) registerElicitationWaiter(elicitationID string) (await func(context.Context) error, cleanup func()) {
-	// Create a channel for this elicitation.
 	ch := make(chan struct{}, 1)
 
-	// Register the channel.
 	cs.pendingElicitationsMu.Lock()
 	if cs.pendingElicitations == nil {
 		cs.pendingElicitations = make(map[string]chan struct{})
@@ -624,7 +622,6 @@ func (cs *ClientSession) registerElicitationWaiter(elicitationID string) (await 
 	cs.pendingElicitations[elicitationID] = ch
 	cs.pendingElicitationsMu.Unlock()
 
-	// Return await and cleanup functions.
 	await = func(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
@@ -759,23 +756,16 @@ func (c *Client) createMessage(ctx context.Context, req *CreateMessageWithToolsR
 // required errors by executing the elicitation handler, waiting for completion notifications,
 // and retrying the operation.
 //
-// This middleware should be added to clients that want automatic URL elicitation handling:
-//
-//	client := mcp.NewClient(impl, opts)
-//	client.AddSendingMiddleware(mcp.urlElicitationMiddleware())
-//
 // TODO(rfindley): this isn't strictly necessary for the SEP, but may be
 // useful. Propose exporting it.
 func urlElicitationMiddleware() Middleware {
 	return func(next MethodHandler) MethodHandler {
 		return func(ctx context.Context, method string, req Request) (Result, error) {
-			// Call the underlying handler.
 			res, err := next(ctx, method, req)
 			if err == nil {
 				return res, nil
 			}
 
-			// Check if this is a URL elicitation required error.
 			var rpcErr *jsonrpc.Error
 			if !errors.As(err, &rpcErr) || rpcErr.Code != CodeURLElicitationRequired {
 				return res, err
@@ -786,18 +776,15 @@ func urlElicitationMiddleware() Middleware {
 				return res, err
 			}
 
-			// Extract the client session.
 			cs, ok := req.GetSession().(*ClientSession)
 			if !ok {
 				return res, err
 			}
 
-			// Check if the client has an elicitation handler.
 			if cs.client.opts.ElicitationHandler == nil {
 				return res, err
 			}
 
-			// Parse the elicitations from the error data.
 			var errorData struct {
 				Elicitations []*ElicitParams `json:"elicitations"`
 			}
@@ -932,16 +919,13 @@ func validateElicitSchema(wireSchema any) (*jsonschema.Schema, error) {
 		return nil, fmt.Errorf("elicit schema must be of type 'object', got %q", schema.Type)
 	}
 
-	// Check if the schema has properties
-	if schema.Properties != nil {
-		for propName, propSchema := range schema.Properties {
-			if propSchema == nil {
-				continue
-			}
+	for propName, propSchema := range schema.Properties {
+		if propSchema == nil {
+			continue
+		}
 
-			if err := validateElicitProperty(propName, propSchema); err != nil {
-				return nil, err
-			}
+		if err := validateElicitProperty(propName, propSchema); err != nil {
+			return nil, err
 		}
 	}
 
@@ -961,7 +945,7 @@ func validateElicitProperty(propName string, propSchema *jsonschema.Schema) erro
 	case "number", "integer":
 		return validateElicitNumberProperty(propName, propSchema)
 	case "boolean":
-		return validateElicitBooleanProperty(propName, propSchema)
+		return validateDefaultProperty[bool](propName, propSchema)
 	case "array":
 		return validateElicitArrayProperty(propName, propSchema)
 	default:
@@ -1101,11 +1085,6 @@ func validateTitledEnumEntry(entry *jsonschema.Schema) error {
 	return nil
 }
 
-// validateElicitBooleanProperty validates boolean-type properties.
-func validateElicitBooleanProperty(propName string, propSchema *jsonschema.Schema) error {
-	return validateDefaultProperty[bool](propName, propSchema)
-}
-
 func validateDefaultProperty[T any](propName string, propSchema *jsonschema.Schema) error {
 	// Validate default value if specified - must be a valid T
 	if propSchema.Default != nil {
@@ -1157,7 +1136,7 @@ var clientMethodInfos = map[string]methodInfo{
 	methodPing:                      newClientMethodInfo(clientSessionMethod((*ClientSession).ping), missingParamsOK),
 	methodListRoots:                 newClientMethodInfo(clientMethod((*Client).listRoots), missingParamsOK),
 	methodCreateMessage:             newClientMethodInfo(clientMethod((*Client).createMessage), 0),
-	methodElicit:                    newClientMethodInfo(clientMethod((*Client).elicit), missingParamsOK),
+	methodElicit:                    newClientMethodInfo(clientMethod((*Client).elicit), 0),
 	notificationCancelled:           newClientMethodInfo(clientSessionMethod((*ClientSession).cancel), notification|missingParamsOK),
 	notificationToolListChanged:     newClientMethodInfo(clientMethod((*Client).callToolChangedHandler), notification|missingParamsOK),
 	notificationPromptListChanged:   newClientMethodInfo(clientMethod((*Client).callPromptChangedHandler), notification|missingParamsOK),
@@ -1165,7 +1144,7 @@ var clientMethodInfos = map[string]methodInfo{
 	notificationResourceUpdated:     newClientMethodInfo(clientMethod((*Client).callResourceUpdatedHandler), notification|missingParamsOK),
 	notificationLoggingMessage:      newClientMethodInfo(clientMethod((*Client).callLoggingHandler), notification),
 	notificationProgress:            newClientMethodInfo(clientSessionMethod((*ClientSession).callProgressNotificationHandler), notification),
-	notificationElicitationComplete: newClientMethodInfo(clientMethod((*Client).callElicitationCompleteHandler), notification|missingParamsOK),
+	notificationElicitationComplete: newClientMethodInfo(clientMethod((*Client).callElicitationCompleteHandler), notification),
 	notificationSubscriptionsAck:    newClientMethodInfo(clientMethod((*Client).callSubscriptionsAckHandler), notification|missingParamsOK),
 }
 
@@ -1527,7 +1506,6 @@ func (c *Client) callElicitationCompleteHandler(ctx context.Context, req *Elicit
 		cs.pendingElicitationsMu.Unlock()
 	}
 
-	// Call the user's handler if provided.
 	if h := c.opts.ElicitationCompleteHandler; h != nil {
 		h(ctx, req)
 	}

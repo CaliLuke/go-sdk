@@ -135,7 +135,8 @@ func TestInputValidationToolError(t *testing.T) {
 	ctx := context.Background()
 
 	type RequiredParams struct {
-		Name string `json:"name" jsonschema:"the name is required"`
+		Name  string `json:"name" jsonschema:"the name is required"`
+		Count *int   `json:"count,omitempty"`
 	}
 	handler := func(ctx context.Context, req *CallToolRequest, args RequiredParams) (*CallToolResult, any, error) {
 		return &CallToolResult{
@@ -148,20 +149,33 @@ func TestInputValidationToolError(t *testing.T) {
 	})
 	defer cleanup()
 
-	// Call the tool with missing required "name" field.
-	result, err := cs.CallTool(ctx, &CallToolParams{
-		Name:      "validate",
-		Arguments: map[string]any{},
-	})
-	if err != nil {
-		t.Fatalf("CallTool returned error: %v; want tool result with IsError", err)
-	}
-	if !result.IsError {
-		t.Fatal("got IsError=false, want IsError=true for missing required param")
-	}
-	text := result.Content[0].(*TextContent).Text
-	if !strings.Contains(text, "name") {
-		t.Errorf("error text %q does not mention missing field \"name\"", text)
+	for _, tc := range []struct {
+		name    string
+		args    map[string]any
+		invalid string
+	}{
+		{"missing", map[string]any{}, "name"},
+		{"wrong type", map[string]any{"name": 2}, "name"},
+		{"extra property", map[string]any{"name": "test", "other": true}, "other"},
+		{"omitted pointer", map[string]any{"name": "test"}, ""},
+		{"present pointer", map[string]any{"name": "test", "count": 3}, ""},
+		{"null pointer", map[string]any{"name": "test", "count": nil}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := cs.CallTool(ctx, &CallToolParams{Name: "validate", Arguments: tc.args})
+			if err != nil {
+				t.Fatalf("CallTool returned a protocol error: %v", err)
+			}
+			if result.IsError != (tc.invalid != "") {
+				t.Fatalf("unexpected IsError=%v: %v", result.IsError, result.Content)
+			}
+			if tc.invalid != "" {
+				text := result.Content[0].(*TextContent).Text
+				if !strings.Contains(text, tc.invalid) {
+					t.Errorf("error text %q does not mention %q", text, tc.invalid)
+				}
+			}
+		})
 	}
 }
 

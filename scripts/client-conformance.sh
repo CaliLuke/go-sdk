@@ -54,16 +54,24 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Set up the work directory.
+# Resolve paths before changing the runner's working directory.
+unset CDPATH
+if [ -n "$CONFORMANCE_REPO" ]; then
+    CONFORMANCE_REPO=$(cd -- "$CONFORMANCE_REPO" && pwd)
+fi
 if [ -n "$RESULT_DIR" ]; then
-    mkdir -p "$RESULT_DIR"
+    mkdir -p -- "$RESULT_DIR"
+    RESULT_DIR=$(cd -- "$RESULT_DIR" && pwd)
     WORKDIR="$RESULT_DIR"
 else
     WORKDIR=$(mktemp -d)
 fi
 
-# Build the conformance server.
 go build -o "$WORKDIR/conformance-client" ./conformance/everything-client
+
+# The runner splits --command on spaces before invoking a shell. Defer
+# expansion of the quoted path to that shell, including under npm --prefix.
+export MCP_GO_CONFORMANCE_CLIENT="$WORKDIR/conformance-client"
 
 # Run conformance tests from the work directory to avoid writing results to the repo.
 echo "Running conformance tests..."
@@ -71,13 +79,13 @@ if [ -n "$CONFORMANCE_REPO" ]; then
     # Run from local checkout using npm run start.
     (cd "$WORKDIR" && \
         npm --prefix "$CONFORMANCE_REPO" run start -- \
-            client --command "$WORKDIR/conformance-client" \
+            client --command '"$MCP_GO_CONFORMANCE_CLIENT"' \
             --suite "$SUITE" \
             ${RESULT_DIR:+--output-dir "$RESULT_DIR"}) || FINAL_EXIT_CODE=$?
 else
     (cd "$WORKDIR" && \
         npx @modelcontextprotocol/conformance@latest \
-        client --command "$WORKDIR/conformance-client" \
+        client --command '"$MCP_GO_CONFORMANCE_CLIENT"' \
         --suite "$SUITE" \
         ${RESULT_DIR:+--output-dir "$RESULT_DIR"}) || FINAL_EXIT_CODE=$?
 fi

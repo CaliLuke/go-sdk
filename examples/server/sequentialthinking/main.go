@@ -11,7 +11,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -59,7 +58,7 @@ type ThinkingSession struct {
 	LastActivity time.Time `json:"lastActivity"`
 	// Branches in the session. Alternative thought paths.
 	Branches []string `json:"branches,omitempty"`
-	// Version for optimistic concurrency control.
+	// Version counts updates since the session started.
 	Version int `json:"version"`
 }
 
@@ -79,7 +78,6 @@ func (s *ThinkingSession) clone() *ThinkingSession {
 // This means:
 // - Read locks protect map access.
 // - Write locks protect map modifications (adding/removing/replacing sessions)
-// - Session field modifications always happen on local copies via CompareAndSwap
 // - No shared ThinkingSession state is ever modified directly
 type SessionStore struct {
 	mu       sync.RWMutex
@@ -108,61 +106,65 @@ func (s *SessionStore) SetSession(session *ThinkingSession) {
 	s.sessions[session.ID] = session
 }
 
-// CompareAndSwap atomically updates a session if the version matches.
-// Returns true if the update succeeded, false if there was a version mismatch.
-//
-// This method implements optimistic concurrency control:
-// 1. Read lock to safely access the map and copy the session
-// 2. Deep copy the session (all modifications happen on this copy)
-// 3. Release read lock and apply updates to the copy
-// 4. Write lock to check version and atomically update if unchanged
-//
-// The read lock in step 1 is necessary to prevent map access races,
-// not to protect ThinkingSession fields (which are never modified in-place).
+// CompareAndSwap applies updateFunc to a private copy, retrying if another
+// writer replaces the session before the update commits.
 func (s *SessionStore) CompareAndSwap(sessionID string, updateFunc func(*ThinkingSession) (*ThinkingSession, error)) error {
 	for {
-		// Get current session
-		s.mu.RLock()
-		current, exists := s.sessions[sessionID]
+		current, exists := s.Session(sessionID)
 		if !exists {
-			s.mu.RUnlock()
 			return fmt.Errorf("session %s not found", sessionID)
 		}
-		// Create a deep copy
-		sessionCopy := current.clone()
-		oldVersion := current.Version
-		s.mu.RUnlock()
-
-		// Apply the update
-		updated, err := updateFunc(sessionCopy)
+		updated, err := updateFunc(current.clone())
 		if err != nil {
 			return err
 		}
 
-		// Try to save
 		s.mu.Lock()
-		current, exists = s.sessions[sessionID]
-		if !exists {
-			s.mu.Unlock()
-			return fmt.Errorf("session %s not found", sessionID)
-		}
-		if current.Version != oldVersion {
-			// Version mismatch, retry
+		// Restarting a session can reuse both its ID and its version.
+		if s.sessions[sessionID] != current {
 			s.mu.Unlock()
 			continue
 		}
-		updated.Version = oldVersion + 1
+		updated.Version = current.Version + 1
 		s.sessions[sessionID] = updated
 		s.mu.Unlock()
 		return nil
 	}
 }
 
-// Sessions returns all thinking sessions in the store.
-func (s *SessionStore) Sessions() []*ThinkingSession {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return slices.Collect(maps.Values(s.sessions))
+// createBranch reserves a free ID and publishes both sessions under one lock
+// so readers can never see a parent pointing to a missing branch.
+func (s *SessionStore) createBranch(sessionID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, ok := s.sessions[sessionID]
+	if !ok {
+		return "", fmt.Errorf("session %s not found", sessionID)
+	}
+
+	parent := current.clone()
+	for n := len(parent.Branches) + 1; ; n++ {
+		id := fmt.Sprintf("%s_branch_%d", sessionID, n)
+		if _, taken := s.sessions[id]; taken {
+			continue
+		}
+		now := time.Now()
+		parent.Branches = append(parent.Branches, id)
+		parent.LastActivity = now
+		parent.Version++
+		s.sessions[sessionID] = parent
+		s.sessions[id] = &ThinkingSession{
+			ID:             id,
+			Problem:        parent.Problem + " (Alternative branch)",
+			Thoughts:       deepCopyThoughts(parent.Thoughts),
+			CurrentThought: len(parent.Thoughts),
+			EstimatedTotal: parent.EstimatedTotal,
+			Status:         "active",
+			Created:        now,
+			LastActivity:   now,
+		}
+		return id, nil
+	}
 }
 
 // SessionsSnapshot returns a deep copy of all sessions for safe concurrent access.
@@ -212,11 +214,6 @@ type ContinueThinkingArgs struct {
 
 // ReviewThinkingArgs are the arguments for reviewing a thinking session.
 type ReviewThinkingArgs struct {
-	SessionID string `json:"sessionId"`
-}
-
-// ThinkingHistoryArgs are the arguments for retrieving thinking history.
-type ThinkingHistoryArgs struct {
 	SessionID string `json:"sessionId"`
 }
 
@@ -292,37 +289,11 @@ func ContinueThinking(ctx context.Context, req *mcp.CallToolRequest, args Contin
 		}, nil, nil
 	}
 
-	// Handle branching
 	if args.CreateBranch {
-		var branchID string
-		var branchSession *ThinkingSession
-
-		err := store.CompareAndSwap(args.SessionID, func(session *ThinkingSession) (*ThinkingSession, error) {
-			branchID = fmt.Sprintf("%s_branch_%d", args.SessionID, len(session.Branches)+1)
-			session.Branches = append(session.Branches, branchID)
-			session.LastActivity = time.Now()
-
-			// Create a new session for the branch (deep copy thoughts)
-			thoughtsCopy := deepCopyThoughts(session.Thoughts)
-			branchSession = &ThinkingSession{
-				ID:             branchID,
-				Problem:        session.Problem + " (Alternative branch)",
-				Thoughts:       thoughtsCopy,
-				CurrentThought: len(session.Thoughts),
-				EstimatedTotal: session.EstimatedTotal,
-				Status:         "active",
-				Created:        time.Now(),
-				LastActivity:   time.Now(),
-			}
-
-			return session, nil
-		})
+		branchID, err := store.createBranch(args.SessionID)
 		if err != nil {
 			return nil, nil, err
 		}
-
-		// Save the branch session
-		store.SetSession(branchSession)
 
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
@@ -429,60 +400,40 @@ func ReviewThinking(ctx context.Context, req *mcp.CallToolRequest, args ReviewTh
 
 // ThinkingHistory handles resource requests for thinking session data and history.
 func ThinkingHistory(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-	// Extract session ID from URI (e.g., "thinking://session_123")
-	u, err := url.Parse(req.Params.URI)
-	if err != nil {
-		return nil, fmt.Errorf("invalid thinking resource URI: %s", req.Params.URI)
-	}
-	if u.Scheme != "thinking" {
-		return nil, fmt.Errorf("invalid thinking resource URI scheme: %s", u.Scheme)
-	}
-
-	sessionID := u.Host
-	if sessionID == "sessions" {
-		// List all sessions - use snapshot for thread safety
-		sessions := store.SessionsSnapshot()
-		data, err := json.MarshalIndent(sessions, "", "  ")
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal sessions: %w", err)
+	uri := req.Params.URI
+	var history any
+	if uri == "thinking://sessions" {
+		history = store.SessionsSnapshot()
+	} else {
+		encoded, ok := strings.CutPrefix(uri, "thinking://")
+		if !ok || encoded == "" || strings.ContainsAny(encoded, "/?#") {
+			return nil, mcp.ResourceNotFoundError(uri)
 		}
-
-		return &mcp.ReadResourceResult{
-			Contents: []*mcp.ResourceContents{
-				{
-					URI:      req.Params.URI,
-					MIMEType: "application/json",
-					Text:     string(data),
-				},
-			},
-		}, nil
+		id, err := url.PathUnescape(encoded)
+		if err != nil {
+			return nil, mcp.ResourceNotFoundError(uri)
+		}
+		session, exists := store.SessionSnapshot(id)
+		if !exists {
+			return nil, mcp.ResourceNotFoundError(uri)
+		}
+		history = session
 	}
 
-	// Get specific session - use snapshot for thread safety
-	session, exists := store.SessionSnapshot(sessionID)
-	if !exists {
-		return nil, fmt.Errorf("session %s not found", sessionID)
-	}
-
-	data, err := json.MarshalIndent(session, "", "  ")
+	data, err := json.MarshalIndent(history, "", "  ")
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal session: %w", err)
+		return nil, fmt.Errorf("failed to marshal thinking history: %w", err)
 	}
-
 	return &mcp.ReadResourceResult{
-		Contents: []*mcp.ResourceContents{
-			{
-				URI:      req.Params.URI,
-				MIMEType: "application/json",
-				Text:     string(data),
-			},
-		},
+		Contents: []*mcp.ResourceContents{{
+			URI:      uri,
+			MIMEType: "application/json",
+			Text:     string(data),
+		}},
 	}, nil
 }
 
-func main() {
-	flag.Parse()
-
+func newServer() *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{Name: "sequential-thinking"}, nil)
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -507,6 +458,18 @@ func main() {
 		MIMEType:    "application/json",
 	}, ThinkingHistory)
 
+	server.AddResourceTemplate(&mcp.ResourceTemplate{
+		Name:        "thinking_session",
+		Description: "Access a single thinking session and its history",
+		URITemplate: "thinking://{sessionId}",
+		MIMEType:    "application/json",
+	}, ThinkingHistory)
+	return server
+}
+
+func main() {
+	flag.Parse()
+	server := newServer()
 	if *httpAddr != "" {
 		handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 			return server

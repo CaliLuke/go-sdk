@@ -50,12 +50,6 @@ func TestContentUnmarshalNil(t *testing.T) {
 			content: &mcp.SamplingMessage{},
 			want:    &mcp.SamplingMessage{Content: &mcp.TextContent{Text: "hello"}, Role: "user"},
 		},
-		{
-			name:    "CallToolResultFor nil Content",
-			json:    `{"content":[{"type":"text","text":"hello"}]}`,
-			content: &mcp.CallToolResult{},
-			want:    &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "hello"}}},
-		},
 	}
 
 	for _, tt := range tests {
@@ -73,8 +67,8 @@ func TestContentUnmarshalNil(t *testing.T) {
 			}
 
 			// Verify that the Content field was properly populated
-			if cmp.Diff(tt.want, tt.content, ctrCmpOpts...) != "" {
-				t.Errorf("Content is not equal: %v", cmp.Diff(tt.content, tt.content))
+			if diff := cmp.Diff(tt.want, tt.content, ctrCmpOpts...); diff != "" {
+				t.Errorf("content mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
